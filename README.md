@@ -61,3 +61,7 @@ The test data of the original study are not included in this repository. Upload 
 files in the app (formats: Instron 9440 force CSV, HBM catman strain export, TA TRIOS DMA text,
 Instron DAQ peak-load workbook, or a specimen table CSV with the columns listed in the Impact tab).
 Put files in `data/samples/` to run the parser tests locally.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Predictions are research estimates, not design values.
