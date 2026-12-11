@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# Research data is kept out of the public repository
+data/samples/
+data/example_impact_flat.csv
+AUDIT.md
+tests/test_private_*.py
