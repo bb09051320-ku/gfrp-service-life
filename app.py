@@ -13,7 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from gfrp import arrhenius as ar
-from gfrp import climate, dma, impact, mechanical
+from gfrp import climate, dma, impact, loaders, mechanical
 from gfrp import degradation as dg
 from gfrp import plots, report
 
@@ -91,42 +91,30 @@ with tabs[0]:
 # =========================================================================== impact data
 with tabs[1]:
     st.subheader("Impact specimen table")
-    c1, c2 = st.columns([1, 1])
-    with c1:
-        if EXAMPLE.exists() and st.button("Load example data set"):
-            ss["impact_df"] = pd.read_csv(EXAMPLE)
-        up = st.file_uploader("…or upload a specimen table (CSV / XLSX)", type=["csv", "xlsx"],
-                              key="imp_tab")
-        if up is not None:
-            ss["impact_df"] = (pd.read_csv(up) if up.name.lower().endswith(".csv")
-                               else pd.read_excel(up))
-        st.caption("Columns: specimen, coating (C/UC), ageing_h, energy_pct, peak_force_N, "
-                   "disp_at_peak_mm, max_disp_mm, incident_energy_J, absorbed_energy_J, "
-                   "thickness_mm, coating_dft_mm. Replicates: just add more rows.")
-    with c2:
-        raws = st.file_uploader("Raw Instron force exports (CSV, several at once)", type=["csv"],
-                                accept_multiple_files=True, key="imp_raw")
-        if raws:
-            recs, traces = [], {}
-            for f in raws:
-                try:
-                    tr = impact.read_force_csv(f)
-                    m = impact.impact_metrics(tr)
-                except Exception as e:  # noqa: BLE001
-                    st.error(f"{f.name}: {e}")
-                    continue
-                meta = impact.infer_metadata(f.name)
-                traces[f.name] = tr
-                recs.append({"specimen": Path(f.name).stem, "coating": meta["coating"],
-                             "ageing_h": meta["ageing_h"], "energy_pct": meta["energy_pct"],
-                             **{k: v for k, v in m.items() if k != "contact_end_index"},
-                             "thickness_mm": t_nom, "coating_dft_mm": 0.0,
-                             "source_file": f.name})
+    if EXAMPLE.exists() and st.button("Load example data set"):
+        ss["impact_df"] = pd.read_csv(EXAMPLE)
+    ups = st.file_uploader(
+        "Upload impact files: a specimen table (CSV/XLSX) and/or raw Instron 9440 force "
+        "exports (CSV). Several at once is fine; the app detects which is which.",
+        type=["csv", "xlsx", "xls", "txt"], accept_multiple_files=True, key="imp_up")
+    st.caption("Specimen table columns: specimen, coating (C/UC), ageing_h, energy_pct, "
+               "peak_force_N, and optionally disp_at_peak_mm, max_disp_mm, incident_energy_J, "
+               "absorbed_energy_J, thickness_mm, coating_dft_mm. Replicates: just add rows. "
+               "Raw force files: coating / ageing / energy are read from the file name "
+               "(e.g. '3000 hr C-75%.csv').")
+    if ups:
+        sig = tuple((f.name, f.size) for f in ups)
+        if ss.get("imp_sig") != sig:
+            df_up, traces, msgs = loaders.load_impact_uploads(ups)
+            ss["imp_sig"], ss["imp_msgs"] = sig, msgs
             ss["raw_traces"] = traces
-            if recs and st.button("Use these traces as the specimen table"):
-                ss["impact_df"] = pd.DataFrame(recs)
-            if recs:
-                st.dataframe(pd.DataFrame(recs).round(3), hide_index=True)
+            if df_up is not None:
+                if "thickness_mm" in df_up:
+                    df_up["thickness_mm"] = df_up["thickness_mm"].fillna(t_nom)
+                ss["impact_df"] = df_up
+                ss.pop("imp_editor", None)
+        for m in ss.get("imp_msgs", []):
+            st.warning(m)
 
     if "impact_df" in ss:
         st.markdown("**Edit metadata or values directly** (coating, ageing, energy are inferred "
@@ -300,178 +288,196 @@ with tabs[2]:
         st.info("Choose a temperature source to compute the acceleration factor.")
 
 # =========================================================================== service life
-with tabs[3]:
+def service_life_tab():
     if "impact_df" not in ss or "env" not in ss:
         st.info("Load impact data (tab 2) and set the service environment (tab 3) first.")
-    else:
-        d = dg.derive_impact_properties(ss["impact_df"].copy())
-        props = {k: v for k, v in dg.PROPERTIES.items() if k in d and v[2]}
-        c1, c2, c3, c4 = st.columns(4)
-        prop = c1.selectbox("Governing property", list(props), format_func=lambda k: props[k][0])
-        model_key = c2.selectbox("Degradation model", ["linear", "exponential", "fickian",
-                                                       "saturating", "auto"],
-                                 format_func=lambda k: "Auto (AICc, conservative)" if k == "auto"
-                                 else f"{dg.MODELS[k].label}: {dg.MODELS[k].equation}")
-        baseline = c3.selectbox("Unaged baseline", ["free", "curve"],
-                                format_func=lambda k: {"free": "Own 0 h coupon (fitted intercept)",
-                                                       "curve": "Energy curve from all 0 h coupons"}[k])
-        thr = c4.slider("Retention threshold", 0.50, 0.95, 0.80, 0.05)
-        with st.expander("Normalisation (sensitivity; default off)"):
-            n1, n2, n3 = st.columns(3)
-            th_exp = n1.number_input("Thickness exponent n  (P × (t_nom/t)^n)", value=0.0,
-                                     step=0.1, help="Theory for plate bending ~1.5 for force; "
-                                     "Calibrate it from your own coupons before using it.")
-            sub_coat = n2.checkbox("Subtract coating DFT from measured thickness", value=True)
-            en_exp = n3.number_input("Energy exponent m  (P × (E_nom/E_i)^m)", value=0.0, step=0.1)
-        spec = st.checkbox("Also show SPECULATIVE energy extrapolation of the rate to 25/50 %",
-                           value=False)
-        dn = dg.normalise(d, prop, t_nom=t_nom, thickness_exp=th_exp, subtract_coating=sub_coat,
-                          energy_exp=en_exp, ce_j_per_mm=ce)
-        env, es = ss["env"], ss["env_settings"]
-        af_c = float(env.loc[1, "AF"])
+        return
+    d = ss["impact_df"].copy()
+    for col in ["ageing_h", "energy_pct", "peak_force_N", "thickness_mm", "coating_dft_mm"]:
+        if col in d:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+    incomplete = d[["coating", "ageing_h", "energy_pct"]].isna().any(axis=1) | \
+        ~d["coating"].isin(["C", "UC"])
+    if incomplete.any():
+        st.warning(f"{int(incomplete.sum())} specimen(s) skipped: coating (C/UC), ageing_h or "
+                   "energy_pct is missing. Fill them in the Impact data tab: "
+                   + ", ".join(d.loc[incomplete, "specimen"].astype(str)))
+        d = d[~incomplete]
+    if d.empty or d["ageing_h"].max() <= 0:
+        st.info("No aged specimens with complete metadata yet, so no rate can be fitted.")
+        return
+    d = dg.derive_impact_properties(d)
+    props = {k: v for k, v in dg.PROPERTIES.items() if k in d and v[2]}
+    c1, c2, c3, c4 = st.columns(4)
+    prop = c1.selectbox("Governing property", list(props), format_func=lambda k: props[k][0])
+    model_key = c2.selectbox("Degradation model", ["linear", "exponential", "fickian",
+                                                   "saturating", "auto"],
+                             format_func=lambda k: "Auto (AICc, conservative)" if k == "auto"
+                             else f"{dg.MODELS[k].label}: {dg.MODELS[k].equation}")
+    baseline = c3.selectbox("Unaged baseline", ["free", "curve"],
+                            format_func=lambda k: {"free": "Own 0 h coupon (fitted intercept)",
+                                                   "curve": "Energy curve from all 0 h coupons"}[k])
+    thr = c4.slider("Retention threshold", 0.50, 0.95, 0.80, 0.05)
+    with st.expander("Normalisation (sensitivity; default off)"):
+        n1, n2, n3 = st.columns(3)
+        th_exp = n1.number_input("Thickness exponent n  (P × (t_nom/t)^n)", value=0.0,
+                                 step=0.1, help="Theory for plate bending ~1.5 for force; "
+                                 "Calibrate it from your own coupons before using it.")
+        sub_coat = n2.checkbox("Subtract coating DFT from measured thickness", value=True)
+        en_exp = n3.number_input("Energy exponent m  (P × (E_nom/E_i)^m)", value=0.0, step=0.1)
+    spec = st.checkbox("Also show SPECULATIVE energy extrapolation of the rate to 25/50 %",
+                       value=False)
+    dn = dg.normalise(d, prop, t_nom=t_nom, thickness_exp=th_exp, subtract_coating=sub_coat,
+                      energy_exp=en_exp, ce_j_per_mm=ce)
+    env, es = ss["env"], ss["env_settings"]
+    af_c = float(env.loc[1, "AF"])
 
-        def af_of_ea(ea, _t=es["temps"], _hf=es["hf"]):
-            ea = np.atleast_1d(ea)
-            # T_eff depends on Ea; evaluate on a grid and interpolate for speed
-            grid = np.linspace(ea.min(), ea.max(), 25) if ea.max() > ea.min() else ea[:1]
-            afg = np.array([ar.history_acceleration_factor(_t, g, t_chamber) for g in grid])
-            return np.interp(ea, grid, afg) * _hf
+    def af_of_ea(ea, _t=es["temps"], _hf=es["hf"]):
+        ea = np.atleast_1d(ea)
+        # T_eff depends on Ea; evaluate on a grid and interpolate for speed
+        grid = np.linspace(ea.min(), ea.max(), 25) if ea.max() > ea.min() else ea[:1]
+        afg = np.array([ar.history_acceleration_factor(_t, g, t_chamber) for g in grid])
+        return np.interp(ea, grid, afg) * _hf
 
-        all_rows, all_fits = [], {}
-        for coat in [c for c in ["UC", "C"] if c in set(dn["coating"])]:
-            try:
-                rows, fits = dg.analyse_coating(
-                    dn, coat, model_key=model_key, baseline=baseline, thr=thr, af_central=af_c,
-                    af_of_ea=af_of_ea, ea_low=ss["ea"][0], ea_mode=ss["ea"][1],
-                    ea_high=ss["ea"][2], knockdown=es["knock"],
-                    speculative_energy_extrapolation=spec)
-                all_rows += rows
-                all_fits[coat] = fits
-            except Exception as e:  # noqa: BLE001
-                st.error(f"{COAT[coat]}: {e}")
-        res = dg.rows_to_frame(all_rows)
-        ss["life_table"] = res
-        ss["life_settings"] = dict(property=props[prop][0], model=model_key, baseline=baseline,
-                                   threshold=thr, thickness_exp=th_exp, energy_exp=en_exp,
-                                   location=ss.get("loc_label", ""), Ea=ss["ea"],
-                                   AF_central=af_c, knockdown=es["knock"])
+    all_rows, all_fits = [], {}
+    for coat in [c for c in ["UC", "C"] if c in set(dn["coating"])]:
+        try:
+            rows, fits = dg.analyse_coating(
+                dn, coat, model_key=model_key, baseline=baseline, thr=thr, af_central=af_c,
+                af_of_ea=af_of_ea, ea_low=ss["ea"][0], ea_mode=ss["ea"][1],
+                ea_high=ss["ea"][2], knockdown=es["knock"],
+                speculative_energy_extrapolation=spec)
+            all_rows += rows
+            all_fits[coat] = fits
+        except Exception as e:  # noqa: BLE001
+            st.error(f"{COAT[coat]}: {e}")
+    res = dg.rows_to_frame(all_rows)
+    ss["life_table"] = res
+    ss["life_settings"] = dict(property=props[prop][0], model=model_key, baseline=baseline,
+                               threshold=thr, thickness_exp=th_exp, energy_exp=en_exp,
+                               location=ss.get("loc_label", ""), Ea=ss["ea"],
+                               AF_central=af_c, knockdown=es["knock"])
 
-        st.markdown(f"### Service life to {thr:.0%} retention of {props[prop][0]}")
-        st.caption(f"Location: {ss.get('loc_label', '-')} · AF (central Ea) = {af_c:.2f} · "
-                   f"Ea = {ss['ea'][0]:g} / {ss['ea'][1]:g} / {ss['ea'][2]:g} kJ/mol")
-        show = res.copy()
-        show["coating"] = show["coating"].map(COAT)
-        nice = show[["coating", "basis", "status", "n_specimens", "n_aged", "model",
-                     "k_per_1000h", "se_k", "p_degradation", "chamber_h", "extrapolation_ratio",
-                     "years", "years_lower95", "mc_p5", "mc_p50", "mc_p95", "note"]]
-        nice = nice.rename(columns={
-            "k_per_1000h": "k (per 1000 h)", "se_k": "SE(k)",
-            "p_degradation": "p (no degradation)", "chamber_h": "Chamber h to threshold",
-            "extrapolation_ratio": "× tested time", "years": "Years (central Ea)",
-            "years_lower95": "Years, 95 % lower bound (rate)", "mc_p5": "MC 5 %",
-            "mc_p50": "MC median", "mc_p95": "MC 95 %"})
-        for c in ["Years (central Ea)", "Years, 95 % lower bound (rate)", "MC 5 %", "MC median",
-                  "MC 95 %", "Chamber h to threshold", "× tested time"]:
-            nice[c] = nice[c].where(nice[c] < 1e6, np.inf)
-        st.dataframe(nice.style.format(precision=3, na_rep="-"), hide_index=True,
+    st.markdown(f"### Service life to {thr:.0%} retention of {props[prop][0]}")
+    st.caption(f"Location: {ss.get('loc_label', '-')} · AF (central Ea) = {af_c:.2f} · "
+               f"Ea = {ss['ea'][0]:g} / {ss['ea'][1]:g} / {ss['ea'][2]:g} kJ/mol")
+    show = res.copy()
+    show["coating"] = show["coating"].map(COAT)
+    nice = show[["coating", "basis", "status", "n_specimens", "n_aged", "model",
+                 "k_per_1000h", "se_k", "p_degradation", "chamber_h", "extrapolation_ratio",
+                 "years", "years_lower95", "mc_p5", "mc_p50", "mc_p95", "note"]]
+    nice = nice.rename(columns={
+        "k_per_1000h": "k (per 1000 h)", "se_k": "SE(k)",
+        "p_degradation": "p (no degradation)", "chamber_h": "Chamber h to threshold",
+        "extrapolation_ratio": "× tested time", "years": "Years (central Ea)",
+        "years_lower95": "Years, 95 % lower bound (rate)", "mc_p5": "MC 5 %",
+        "mc_p50": "MC median", "mc_p95": "MC 95 %"})
+    for c in ["Years (central Ea)", "Years, 95 % lower bound (rate)", "MC 5 %", "MC median",
+              "MC 95 %", "Chamber h to threshold", "× tested time"]:
+        nice[c] = nice[c].where(nice[c] < 1e6, np.inf)
+    st.dataframe(nice.style.format(precision=3, na_rep="-"), hide_index=True,
+                 width="stretch")
+    st.plotly_chart(plots.life_bar(res[res["status"].str.startswith(("Measured", "Inferred"))]),
+                    width="stretch")
+
+    # ---- plain-language findings
+    st.markdown("#### What this says")
+    msgs = []
+    for coat in all_fits:
+        pf = all_fits[coat].get("Pooled")
+        if pf is None:
+            continue
+        p = pf.p_degradation()
+        yrs = pf.life_hours(thr) * af_c / ar.HOURS_PER_YEAR / es["knock"]
+        if np.isfinite(p) and p > 0.05:
+            msgs.append(f"**{COAT[coat]}**: the loss of {props[prop][0]} over "
+                        f"{int(dn['ageing_h'].max())} h is **not statistically significant** "
+                        f"(one-sided p = {p:.2f}). The central estimate of {fmt_years(yrs)} years "
+                        "is a projection of a trend the data cannot yet confirm; quote the "
+                        "lower bound and say degradation was not demonstrated.")
+        else:
+            msgs.append(f"**{COAT[coat]}**: significant degradation (p = {p:.3f}); "
+                        f"pooled life {fmt_years(yrs)} years at central Ea.")
+        ratio = pf.life_hours(thr) / max(dn["ageing_h"].max(), 1)
+        if np.isfinite(ratio) and ratio > 5:
+            msgs.append(f"{COAT[coat]}: the threshold is reached at {ratio:.1f}× the longest "
+                        "test time, so the shape of the model (linear vs sqrt-t vs saturating) "
+                        "controls the answer. Treat as speculative.")
+    if "UC" in all_fits and "C" in all_fits and all_fits["UC"].get("Pooled") and \
+            all_fits["C"].get("Pooled"):
+        tval, pv = dg.compare_rates(all_fits["C"]["Pooled"], all_fits["UC"]["Pooled"])
+        msgs.append(f"Coated vs uncoated degradation rate: t = {tval:.2f}, p = {pv:.2f}. "
+                    + ("The coating effect on the rate is **not significant**."
+                       if pv > 0.05 else "The rates differ significantly."))
+    for coat in all_fits:
+        aged = sorted(dn.loc[(dn.coating == coat) & (dn.ageing_h > 0), "energy_pct"].unique())
+        if len(aged) >= 2 and model_key != "auto":
+            it = dg.interaction_test(dn[dn.coating == coat], aged, model_key)
+            msgs.append(f"{COAT[coat]} energy × ageing test (is the rate the same at "
+                        f"{', '.join(f'{a:g}' for a in aged)} %?): F = {it['F']:.2f}, "
+                        f"p = {it['p']:.2f}. "
+                        + ("No evidence that energy changes the rate, so transferring the "
+                           "pooled rate to 25/50 % is not contradicted (but it is not tested "
+                           "either)." if it["p"] > 0.05 else
+                           "The rate depends on energy: do NOT transfer it to 25/50 %."))
+    for m in msgs:
+        st.markdown("- " + m)
+
+    # ---- per-basis fit plots
+    st.markdown("#### Fits")
+    bases = sorted({b for f in all_fits.values() for b in f})
+    b = st.selectbox("Basis", bases, index=bases.index("Pooled") if "Pooled" in bases else 0)
+    horizon = st.slider("Plot horizon (chamber h)", 4000, 100000, 40000, 2000)
+    st.plotly_chart(plots.retention_plot({c: f.get(b) for c, f in all_fits.items()}, b, thr,
+                                         horizon, af_c), width="stretch")
+
+    with st.expander("Model comparison (AICc) for the pooled fits"):
+        comp = []
+        for coat in all_fits:
+            pts, md, _ = dg.points_for(dn[dn.coating == coat],
+                                       sorted(dn.loc[dn.coating == coat, "energy_pct"].unique()),
+                                       baseline)
+            _, fs = dg.select_model(pts, md, thr)
+            for k, f in fs.items():
+                comp.append({"coating": COAT[coat], "model": f.model.label,
+                             "equation": f.model.equation, "k": f.k, "SE(k)": f.se_k,
+                             "R_inf": f.rinf, "n": f.n, "params": f.p, "AICc": f.aicc,
+                             "R²": f.r2, "chamber h": f.life_hours(thr),
+                             "years (central)": f.life_hours(thr) * af_c / 8766 / es["knock"]})
+        comp = pd.DataFrame(comp)
+        ss["model_comp"] = comp
+        st.dataframe(comp.style.format(precision=4, na_rep="-"), hide_index=True,
                      width="stretch")
-        st.plotly_chart(plots.life_bar(res[res["status"].str.startswith(("Measured", "Inferred"))]),
-                        width="stretch")
+        st.caption("With 3 ageing times and one coupon per condition, AICc differences are "
+                   "small; 'Auto' then picks the most conservative of the near-equivalent "
+                   "models. The saturating model needs more ageing times to be identifiable.")
 
-        # ---- plain-language findings
-        st.markdown("#### What this says")
-        msgs = []
-        for coat in all_fits:
-            pf = all_fits[coat].get("Pooled")
-            if pf is None:
-                continue
-            p = pf.p_degradation()
-            yrs = pf.life_hours(thr) * af_c / ar.HOURS_PER_YEAR / es["knock"]
-            if np.isfinite(p) and p > 0.05:
-                msgs.append(f"**{COAT[coat]}**: the loss of {props[prop][0]} over "
-                            f"{int(dn['ageing_h'].max())} h is **not statistically significant** "
-                            f"(one-sided p = {p:.2f}). The central estimate of {fmt_years(yrs)} years "
-                            "is a projection of a trend the data cannot yet confirm; quote the "
-                            "lower bound and say degradation was not demonstrated.")
-            else:
-                msgs.append(f"**{COAT[coat]}**: significant degradation (p = {p:.3f}); "
-                            f"pooled life {fmt_years(yrs)} years at central Ea.")
-            ratio = pf.life_hours(thr) / max(dn["ageing_h"].max(), 1)
-            if np.isfinite(ratio) and ratio > 5:
-                msgs.append(f"{COAT[coat]}: the threshold is reached at {ratio:.1f}× the longest "
-                            "test time, so the shape of the model (linear vs sqrt-t vs saturating) "
-                            "controls the answer. Treat as speculative.")
-        if "UC" in all_fits and "C" in all_fits and all_fits["UC"].get("Pooled") and \
-                all_fits["C"].get("Pooled"):
-            tval, pv = dg.compare_rates(all_fits["C"]["Pooled"], all_fits["UC"]["Pooled"])
-            msgs.append(f"Coated vs uncoated degradation rate: t = {tval:.2f}, p = {pv:.2f}. "
-                        + ("The coating effect on the rate is **not significant**."
-                           if pv > 0.05 else "The rates differ significantly."))
-        for coat in all_fits:
-            aged = sorted(dn.loc[(dn.coating == coat) & (dn.ageing_h > 0), "energy_pct"].unique())
-            if len(aged) >= 2 and model_key != "auto":
-                it = dg.interaction_test(dn[dn.coating == coat], aged, model_key)
-                msgs.append(f"{COAT[coat]} energy × ageing test (is the rate the same at "
-                            f"{', '.join(f'{a:g}' for a in aged)} %?): F = {it['F']:.2f}, "
-                            f"p = {it['p']:.2f}. "
-                            + ("No evidence that energy changes the rate, so transferring the "
-                               "pooled rate to 25/50 % is not contradicted (but it is not tested "
-                               "either)." if it["p"] > 0.05 else
-                               "The rate depends on energy: do NOT transfer it to 25/50 %."))
-        for m in msgs:
-            st.markdown("- " + m)
+    with st.expander("Sensitivity: how much do the modelling choices move the answer?"):
+        sens = []
+        for n_ in [0.0, 0.4, 1.5]:
+            for base_ in ["free", "curve"]:
+                dd = dg.normalise(d, prop, t_nom=t_nom, thickness_exp=n_,
+                                  subtract_coating=sub_coat, energy_exp=en_exp, ce_j_per_mm=ce)
+                r = {"thickness exponent n": n_, "baseline": base_}
+                for coat in ["UC", "C"]:
+                    dc = dd[dd.coating == coat]
+                    if dc.empty:
+                        continue
+                    pts, md, _ = dg.points_for(dc, sorted(dc["energy_pct"].unique()), base_)
+                    f = dg.fit(pts, "linear" if model_key == "auto" else model_key, md)
+                    r[f"{COAT[coat]} years"] = f.life_hours(thr) * af_c / 8766 / es["knock"]
+                    r[f"{COAT[coat]} p"] = f.p_degradation()
+                sens.append(r)
+        sens = pd.DataFrame(sens)
+        ss["sensitivity"] = sens
+        st.dataframe(sens.style.format(precision=3, na_rep="-"), hide_index=True,
+                     width="stretch")
+        st.caption("If coated-vs-uncoated ranking flips between rows, the data do not "
+                   "support a claim that the coating extends life.")
 
-        # ---- per-basis fit plots
-        st.markdown("#### Fits")
-        bases = sorted({b for f in all_fits.values() for b in f})
-        b = st.selectbox("Basis", bases, index=bases.index("Pooled") if "Pooled" in bases else 0)
-        horizon = st.slider("Plot horizon (chamber h)", 4000, 100000, 40000, 2000)
-        st.plotly_chart(plots.retention_plot({c: f.get(b) for c, f in all_fits.items()}, b, thr,
-                                             horizon, af_c), width="stretch")
 
-        with st.expander("Model comparison (AICc) for the pooled fits"):
-            comp = []
-            for coat in all_fits:
-                pts, md, _ = dg.points_for(dn[dn.coating == coat],
-                                           sorted(dn.loc[dn.coating == coat, "energy_pct"].unique()),
-                                           baseline)
-                _, fs = dg.select_model(pts, md, thr)
-                for k, f in fs.items():
-                    comp.append({"coating": COAT[coat], "model": f.model.label,
-                                 "equation": f.model.equation, "k": f.k, "SE(k)": f.se_k,
-                                 "R_inf": f.rinf, "n": f.n, "params": f.p, "AICc": f.aicc,
-                                 "R²": f.r2, "chamber h": f.life_hours(thr),
-                                 "years (central)": f.life_hours(thr) * af_c / 8766 / es["knock"]})
-            comp = pd.DataFrame(comp)
-            ss["model_comp"] = comp
-            st.dataframe(comp.style.format(precision=4, na_rep="-"), hide_index=True,
-                         width="stretch")
-            st.caption("With 3 ageing times and one coupon per condition, AICc differences are "
-                       "small; 'Auto' then picks the most conservative of the near-equivalent "
-                       "models. The saturating model needs more ageing times to be identifiable.")
-
-        with st.expander("Sensitivity: how much do the modelling choices move the answer?"):
-            sens = []
-            for n_ in [0.0, 0.4, 1.5]:
-                for base_ in ["free", "curve"]:
-                    dd = dg.normalise(d, prop, t_nom=t_nom, thickness_exp=n_,
-                                      subtract_coating=sub_coat, energy_exp=en_exp, ce_j_per_mm=ce)
-                    r = {"thickness exponent n": n_, "baseline": base_}
-                    for coat in ["UC", "C"]:
-                        dc = dd[dd.coating == coat]
-                        if dc.empty:
-                            continue
-                        pts, md, _ = dg.points_for(dc, sorted(dc["energy_pct"].unique()), base_)
-                        f = dg.fit(pts, "linear" if model_key == "auto" else model_key, md)
-                        r[f"{COAT[coat]} years"] = f.life_hours(thr) * af_c / 8766 / es["knock"]
-                        r[f"{COAT[coat]} p"] = f.p_degradation()
-                    sens.append(r)
-            sens = pd.DataFrame(sens)
-            ss["sensitivity"] = sens
-            st.dataframe(sens.style.format(precision=3, na_rep="-"), hide_index=True,
-                         width="stretch")
-            st.caption("If coated-vs-uncoated ranking flips between rows, the data do not "
-                       "support a claim that the coating extends life.")
+with tabs[3]:
+    service_life_tab()
 
 
 # =========================================================================== ILSS / flexural
@@ -482,11 +488,17 @@ def mech_tab(test: str):
                           type=["xlsx", "csv"])
     key = f"{test}_tab"
     if up is not None and ss.get(f"{key}_name") != up.name:
-        if up.name.lower().endswith(".csv"):
-            ss[key], ss[f"{test}_curves"] = pd.read_csv(up), {}
-        else:
-            ss[key], ss[f"{test}_curves"] = mechanical.read_instron_daq_workbook(up)
-        ss[f"{key}_name"] = up.name
+        try:
+            if up.name.lower().endswith(".csv"):
+                ss[key], ss[f"{test}_curves"] = (
+                    pd.read_csv(up, sep=None, engine="python", encoding="utf-8-sig"), {})
+            else:
+                ss[key], ss[f"{test}_curves"] = mechanical.read_instron_daq_workbook(up)
+            ss[f"{key}_name"] = up.name
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Could not read {up.name}: {e}. Expected the Instron DAQ 'Peak Load "
+                     "Summary' workbook or a CSV with the columns listed below.")
+            return
     if key not in ss:
         st.info("Upload a file. Columns: specimen, coating, ageing_h, peak_load_N, "
                 "disp_at_peak_mm, width_1..5_mm, thickness_1..5_mm.")
